@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+        python-version: ["3.9", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Syntax
+        run: python -m py_compile pkg-receipt-auditor tests/test.py
+      - name: Unit and smoke tests
+        run: |
+          chmod +x pkg-receipt-auditor tests/test.py
+          python tests/test.py
+      - name: Portable real-path smoke
+        run: |
+          printf 'pkg-receipt-auditor\nREADME.md\nmissing-file\n' > /tmp/receipt.txt
+          ./pkg-receipt-auditor --manifest /tmp/receipt.txt --root . --show missing

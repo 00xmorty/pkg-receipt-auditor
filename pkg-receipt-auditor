@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Read-only audit of paths recorded in a macOS package receipt."""
+
+import argparse
+import json
+import os
+import plistlib
+import subprocess
+import sys
+from pathlib import Path
+
+VERSION = "0.1.0"
+
+
+def pkgutil(*args):
+    try:
+        return subprocess.run(
+            ["/usr/sbin/pkgutil", *args], check=True, capture_output=True, text=False
+        ).stdout
+    except FileNotFoundError:
+        raise RuntimeError("pkgutil is available only on macOS") from None
+    except subprocess.CalledProcessError as exc:
+        message = exc.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(message or "pkgutil could not read that receipt") from None
+
+
+def receipt(package):
+    info = plistlib.loads(pkgutil("--pkg-info-plist", package))
+    paths = pkgutil("--files", package).decode("utf-8", "replace").splitlines()
+    volume = Path(info.get("volume", "/"))
+    location = str(info.get("install-location", "")).lstrip("/")
+    return info, volume / location, paths
+
+
+def fixture(manifest, root):
+    paths = Path(manifest).read_text(encoding="utf-8").splitlines()
+    return {"pkgid": "fixture", "volume": str(root), "install-location": ""}, Path(root), paths
+
+
+def inspect(base, paths):
+    rows = []
+    totals = {"recorded": 0, "present": 0, "missing": 0, "files": 0, "directories": 0, "bytes": 0, "unsafe_paths": 0}
+    for raw in paths:
+        raw = raw.strip()
+        if not raw:
+            continue
+        totals["recorded"] += 1
+        relative = Path(raw)
+        unsafe = relative.is_absolute() or ".." in relative.parts
+        if unsafe:
+            totals["unsafe_paths"] += 1
+            rows.append({"path": raw, "state": "unsafe", "kind": "unknown", "bytes": 0})
+            continue
+        target = base / relative
+        try:
+            stat = target.lstat()
+            present = True
+        except OSError:
+            present = False
+            stat = None
+        if not present:
+            totals["missing"] += 1
+            rows.append({"path": raw, "state": "missing", "kind": "unknown", "bytes": 0})
+        else:
+            totals["present"] += 1
+            kind = "directory" if target.is_dir() else "file"
+            size = stat.st_size if kind == "file" else 0
+            totals["directories" if kind == "directory" else "files"] += 1
+            totals["bytes"] += size
+            rows.append({"path": raw, "state": "present", "kind": kind, "bytes": size})
+    return totals, rows
+
+
+def human_size(value):
+    size = float(value)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size < 1024 or unit == "GiB":
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GiB"
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Audit a macOS package receipt without changing files.")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--package", help="package id from: pkgutil --pkgs")
+    source.add_argument("--manifest", help="newline path fixture (portable test mode)")
+    parser.add_argument("--root", default="/", help="fixture root; package mode uses receipt metadata")
+    parser.add_argument("--format", choices=("text", "json"), default="text")
+    parser.add_argument("--show", choices=("summary", "missing", "all"), default="summary")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    args = parser.parse_args()
+    try:
+        info, base, paths = receipt(args.package) if args.package else fixture(args.manifest, args.root)
+        totals, rows = inspect(base, paths)
+    except (OSError, RuntimeError, plistlib.InvalidFileException) as exc:
+        parser.error(str(exc))
+    result = {"version": VERSION, "package": args.package or "fixture", "base": str(base), "summary": totals}
+    selected = rows if args.show == "all" else [row for row in rows if row["state"] != "present"] if args.show == "missing" else []
+    if selected:
+        result["paths"] = selected
+    if args.format == "json":
+        print(json.dumps(result, indent=2))
+    else:
+        print("Package Receipt Auditor")
+        print(f"Package: {result['package']}")
+        print(f"Install base: {base}")
+        print(f"Recorded: {totals['recorded']} | Present: {totals['present']} | Missing: {totals['missing']}")
+        print(f"Regular-file bytes observed: {human_size(totals['bytes'])} | Unsafe receipt paths: {totals['unsafe_paths']}")
+        for row in selected:
+            print(f"[{row['state'].upper()}] {row['path']} ({row['kind']}, {row['bytes']} B)")
+        print("Read-only: nothing was deleted, forgotten, installed, or changed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
